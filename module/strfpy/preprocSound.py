@@ -1101,6 +1101,8 @@ def estimate_SNR(srData, smWindow=31, smWindowCoh=7):
         resp = srData['datasets'][iSet]['resp']
 
         ntrials = len(resp['trialDurations'])
+        if ntrials < 2:
+            continue
 
         # Divide the data into two even halfs
         if (ntrials % 2):
