@@ -1937,18 +1937,7 @@ def process_unit_strf(nwb_file, unit_name, model_dir=None, trials_type='playback
 
     # we will save the models to the model directory
     if model_dir is not None:
-        if not os.path.exists(model_dir):
-            os.makedirs(model_dir)
-        print("Saving Models to %s" % model_dir)
-        unit_model_dir = os.path.join(model_dir, f"{identifier}_{unit_name}")
-        if not os.path.exists(unit_model_dir):
-            os.makedirs(unit_model_dir)
-        # Save the models as pickle files
-        for model in all_models.keys():
-            model_path = os.path.join(unit_model_dir, f"{int(unit_name)}_{model}.pkl")
-            with open(model_path, 'wb') as f:
-                pickle.dump(all_models[model], f)
-        print("Models saved successfully.")
+        save_unit_models(all_models, model_dir, identifier, unit_name)
     result = {
         'nwb_file_identifier': identifier,
         'unit' : unit_name,
@@ -1958,13 +1947,61 @@ def process_unit_strf(nwb_file, unit_name, model_dir=None, trials_type='playback
     
     return result
 
-def process_unit(nwb_file, unit_name, model_dir=None, trials_type='playback_trials', segmentBuffer=30, nPCs=50):
+def save_unit_models(all_models, model_dir, identifier, unit_name):
+    '''Saves each model of all_models in model_dir/<nwb name>_<unit>/<unit>_<model>.pkl.
+       When identifier is a file path only its base name (without extension) is used for the directory name.'''
+    unit_model_dir = os.path.join(model_dir, f"{os.path.splitext(os.path.basename(str(identifier)))[0]}_{unit_name}")
+    os.makedirs(unit_model_dir, exist_ok=True)
+    print("Saving Models to %s" % unit_model_dir)
+    for model in all_models.keys():
+        model_path = os.path.join(unit_model_dir, f"{int(unit_name)}_{model}.pkl")
+        with open(model_path, 'wb') as f:
+            pickle.dump(all_models[model], f)
+    print("Models saved successfully.")
+
+
+def slim_unit_models(all_models, fitInfo):
+    '''Returns a copy of the models of process_unit() without the large arrays, as plain dictionaries:
+       - seg and seg+ID models (fit_seg): everything except the covariance matrices Cxx, Cxy and the stored errors.
+         The seg+ID models also get the basis parameters (basis_args, nD) needed to rebuild their RFs.
+       - PCAs: components_, mean_, explained_variance_ (float32 for components_) - enough to project the seg+ID weights
+         back to the spectrogram/MPS window (rf = W @ components_) and to transform new stimuli ((x - mean_) @ components_.T).
+       - STRF (trnDirectFit modelParams): the scalar and list options, the strf w1, b1, R2CV, stimAvg and delays
+         (not the jackknife covariances CS_JN, CSR_JN).
+       fitInfo holds the fit parameters of process_unit() and is saved as an extra entry 'fitInfo'.'''
+    slim = dict()
+    for name, model in all_models.items():
+        if name.startswith('pca_'):
+            slim[name] = {'components_': model.components_.astype(np.float32),
+                          'mean_': model.mean_,
+                          'explained_variance_': model.explained_variance_,
+                          'explained_variance_ratio_': model.explained_variance_ratio_,
+                          'n_components': model.n_components_}
+        elif name == 'strfModel':
+            # CS_JN and CSR_JN (jackknifed stimulus auto- and cross-covariances) are ~500 MB; DS lists the temporary files
+            slim[name] = {k: v for k, v in model.items()
+                          if k not in ('CS_JN', 'CSR_JN', 'DS') and
+                          (np.isscalar(v) or isinstance(v, (list, tuple)) or k in ('w1', 'b1', 'R2CV', 'stimAvg', 'delays'))}
+        else:   # fit_seg models
+            slim[name] = {k: v for k, v in model.items() if k not in ('Cxx', 'Cxy') and not k.startswith('error_')}
+            if name.startswith('segIDModelLG'):
+                slim[name]['basis_args'] = fitInfo['laguerre_args']
+                slim[name]['nD'] = fitInfo['nLaguerre']
+            elif name.startswith('segIDModelDG'):
+                slim[name]['basis_args'] = fitInfo['DOGS_args']
+                slim[name]['nD'] = fitInfo['nDOGS']
+    slim['fitInfo'] = fitInfo
+    return slim
+
+
+def process_unit(nwb_file, unit_name, model_dir=None, trials_type='playback_trials', segmentBuffer=30, nPCs=50, slim_models=True):
     ''' Fits using ridge or modified ridge 4 encoding models using the data structure in srData.  The four encoding models are:
             a segmentation model,
             a segmenation + identification using LG expansion
             a segmentation + identification using DOGS expansion
             a classic STRF
-            
+        When model_dir is given the models are saved in model_dir/<nwb name>_<unit>/.  With slim_models=True (default)
+        the covariance matrices are not saved (see slim_unit_models): with nPCs=100 a full seg+ID model is ~200 MB.
     '''
 
     # Segmentation and fit parameters - this could be a dictionary of options
@@ -2074,18 +2111,13 @@ def process_unit(nwb_file, unit_name, model_dir=None, trials_type='playback_tria
 
     # we will save the models to the model directory
     if model_dir is not None:
-        if not os.path.exists(model_dir):
-            os.makedirs(model_dir)
-        print("Saving Models to %s" % model_dir)
-        unit_model_dir = os.path.join(model_dir, f"{identifier}_{unit_name}")
-        if not os.path.exists(unit_model_dir):
-            os.makedirs(unit_model_dir)
-        # Save the models as pickle files
-        for model in all_models.keys():
-            model_path = os.path.join(unit_model_dir, f"{int(unit_name)}_{model}.pkl")
-            with open(model_path, 'wb') as f:
-                pickle.dump(all_models[model], f)
-        print("Models saved successfully.")
+        if slim_models:
+            # Basis and fit parameters needed to rebuild the RFs and predictions from the slim models
+            fitInfo = {'nPoints': nPoints, 'nLaguerre': nLaguerre, 'nDOGS': nDOGS, 'nPCs': nPCs,
+                       'segmentBuffer': segmentBuffer, 'respChunkLen': respChunkLen, 'event_types': event_types,
+                       'laguerre_args': laguerre_args, 'DOGS_args': DOGS_args, 'strfLength': strfLength}
+            all_models = slim_unit_models(all_models, fitInfo)
+        save_unit_models(all_models, model_dir, identifier, unit_name)
     result = {
         'nwb_file_identifier': identifier,
         'unit' : unit_name,
@@ -2193,18 +2225,7 @@ def process_unit_nostrf(nwb_file, unit_name, model_dir=None, trials_type='playba
 
     # we will save the models to the model directory
     if model_dir is not None:
-        if not os.path.exists(model_dir):
-            os.makedirs(model_dir)
-        print("Saving Models to %s" % model_dir)
-        unit_model_dir = os.path.join(model_dir, f"{identifier}_{unit_name}")
-        if not os.path.exists(unit_model_dir):
-            os.makedirs(unit_model_dir)
-        # Save the models as pickle files
-        for model in all_models.keys():
-            model_path = os.path.join(unit_model_dir, f"{int(unit_name)}_{model}.pkl")
-            with open(model_path, 'wb') as f:
-                pickle.dump(all_models[model], f)
-        print("Models saved successfully.")
+        save_unit_models(all_models, model_dir, identifier, unit_name)
     result = {
         'nwb_file_identifier': identifier,
         'unit' : unit_name,

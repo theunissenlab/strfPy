@@ -5,6 +5,11 @@ Each unit's result is saved to its own pickle file in unit_dir as soon as it is 
 (crash, Ctrl-C) running the same command again only fits the units that are missing.  When all units are done the results
 are gathered in a single DataFrame and saved to out_pkl (same format as resultsDF in runFile.ipynb).
 
+The fitted models (STRF, seg, seg+ID LG/DG for spectrogram and MPS, and the PCAs) of each unit are saved in
+model_dir/<nwb name>_<unit>/<unit>_<model>.pkl (model_dir defaults to unit_dir).  By default they are "slim": without the
+covariance matrices (see strfpy.calcSegmentedModel.slim_unit_models), ~ a few MB per unit.  --full_models saves everything
+(~1 GB per unit with nPCs = 100).  --no_models saves no models.
+
 Memory: the seg+ID fits store one (nb x nb) auto-covariance matrix per stimulus, where nb = 25 Laguerre x 2 events x nPCs.
 With nPCs = 100 a unit peaks at ~17 GB, so 6 workers use ~100 GB.  The memory grows as nPCs^2: reduce the number of workers
 for larger nPCs (e.g. nPCs = 200 needs ~4x more memory per unit).
@@ -37,7 +42,7 @@ import pandas as pd
 
 def run_one_unit(args):
     """Fits all the models for one unit and saves the result in unit_dir/unit_<unit>.pkl"""
-    nwb_file, unit, segmentBuffer, nPCs, unit_dir, verbose = args
+    nwb_file, unit, segmentBuffer, nPCs, unit_dir, model_dir, slim_models, verbose = args
     warnings.filterwarnings('ignore')
 
     # trnDirectFit writes temporary files in tempdir/<nwb identifier>, which is shared by all the units of a file:
@@ -48,10 +53,10 @@ def run_one_unit(args):
 
     t0 = time.time()
     if verbose:
-        result = process_unit(nwb_file, unit, segmentBuffer=segmentBuffer, nPCs=nPCs)
+        result = process_unit(nwb_file, unit, model_dir=model_dir, segmentBuffer=segmentBuffer, nPCs=nPCs, slim_models=slim_models)
     else:
         with contextlib.redirect_stdout(io.StringIO()):
-            result = process_unit(nwb_file, unit, segmentBuffer=segmentBuffer, nPCs=nPCs)
+            result = process_unit(nwb_file, unit, model_dir=model_dir, segmentBuffer=segmentBuffer, nPCs=nPCs, slim_models=slim_models)
 
     # result is None when the unit has no valid trials: the None is saved anyway so that a resumed run does not try this unit again
     with open(os.path.join(unit_dir, 'unit_%d.pkl' % unit), 'wb') as f:
@@ -71,11 +76,15 @@ def main():
     parser.add_argument('--nPCs', type=int, default=50, help='number of PCs of the seg+ID features')
     parser.add_argument('--segmentBuffer', type=int, default=30, help='ms of stimulus before each event in the seg+ID windows')
     parser.add_argument('--nWorkers', type=int, default=6, help='number of units fitted in parallel')
+    parser.add_argument('--model_dir', default=None, help='folder for the fitted models (default: unit_dir)')
+    parser.add_argument('--full_models', action='store_true', help='save the full models, including the covariance matrices')
+    parser.add_argument('--no_models', action='store_true', help='do not save the models')
     parser.add_argument('--verbose', action='store_true', help='show the output of process_unit')
     args = parser.parse_args()
 
     unit_dir = args.unit_dir if args.unit_dir is not None else os.path.splitext(args.out)[0] + '_units'
     os.makedirs(unit_dir, exist_ok=True)
+    model_dir = None if args.no_models else (args.model_dir if args.model_dir is not None else unit_dir)
 
     # The good units, as in runFile.ipynb
     import pynwb
@@ -90,7 +99,8 @@ def main():
     if len(todo) > 0:
         from multiprocessing import Pool
         with Pool(args.nWorkers) as pool:
-            pool.map(run_one_unit, [(args.nwb_file, u, args.segmentBuffer, args.nPCs, unit_dir, args.verbose) for u in todo], chunksize=1)
+            pool.map(run_one_unit, [(args.nwb_file, u, args.segmentBuffer, args.nPCs, unit_dir, model_dir, not args.full_models, args.verbose)
+                                    for u in todo], chunksize=1)
 
     results = []
     skipped = []
