@@ -1994,7 +1994,7 @@ def slim_unit_models(all_models, fitInfo):
     return slim
 
 
-def process_unit(nwb_file, unit_name, model_dir=None, trials_type='playback_trials', segmentBuffer=30, nPCs=50, slim_models=True):
+def process_unit(nwb_file, unit_name, model_dir=None, trials_type='playback_trials', segmentBuffer=30, nPCs=50, slim_models=True, snr_seed=0, nPerm=10000):
     ''' Fits using ridge or modified ridge 4 encoding models using the data structure in srData.  The four encoding models are:
             a segmentation model,
             a segmenation + identification using LG expansion
@@ -2002,6 +2002,7 @@ def process_unit(nwb_file, unit_name, model_dir=None, trials_type='playback_tria
             a classic STRF
         When model_dir is given the models are saved in model_dir/<nwb name>_<unit>/.  With slim_models=True (default)
         the covariance matrices are not saved (see slim_unit_models): with nPCs=100 a full seg+ID model is ~200 MB.
+        snr_seed and nPerm are the seed and number of permutations of the permutation test for the SNR (pSNR) - see process_unit_snr().
     '''
 
     # Segmentation and fit parameters - this could be a dictionary of options
@@ -2027,7 +2028,7 @@ def process_unit(nwb_file, unit_name, model_dir=None, trials_type='playback_tria
     preprocess_srData(srData, respChunkLen=respChunkLen, segmentBuffer=segmentBuffer, tdelta=0, plotFlg = -1, derivativeThresh=0.3)
 
     # Estimate the single trial SNR for this data set
-    snrEst, f, snrEstf, cumInfo, totWeight, pSNR = preprocSound.estimate_SNR(srData)
+    snrEst, f, snrEstf, cumInfo, totWeight, pSNR = preprocSound.estimate_SNR(srData, nPerm=nPerm, rng=snr_seed)
     evOne= snrEst/(snrEst + 1)     # The expected variance (R2-ceiling) for one trial - not used here
     r2num = 0
     r2den = 0
@@ -2123,6 +2124,7 @@ def process_unit(nwb_file, unit_name, model_dir=None, trials_type='playback_tria
         'unit' : unit_name,
         'r2Ceil' : EV,
         'snr' : snrEst,
+        'pSNR' : pSNR,
         'f' : f,
         'snrEstf' : snrEstf,
         'cumInfo' : cumInfo,
@@ -2145,6 +2147,44 @@ def process_unit(nwb_file, unit_name, model_dir=None, trials_type='playback_tria
         'nPCs' : nPCs
     }
     
+    return result
+
+def process_unit_snr(nwb_file, unit_name, trials_type='playback_trials', snr_seed=0, nPerm=10000):
+    ''' Calculates only the SNR part of process_unit(): the single trial SNR, its p-value from the permutation test
+        (pSNR), the R2 ceiling and the SNR as a function of frequency.  No models are fitted, so this is fast.
+        It is used to add pSNR to results obtained before the permutation test was added (see runFileParallel.py) and
+        to decide whether a unit is auditory before fitting the models.
+        The values are the same as the ones calculated in process_unit() (with the same snr_seed and nPerm).
+        Returns a dictionary with the same keys as the corresponding entries of process_unit()'s result,
+        or None if the unit has no valid trials.
+    '''
+    srData = preprocSound.preprocess_sound_nwb(nwb_file, trials_type, unit_name, preprocess_type='ft')
+    if srData is None:   # No valid trials for this unit - skip it
+        print('Skipping unit %s: no valid trials in %s' % (unit_name, trials_type))
+        return None
+    # preprocess_srData() is not needed: estimate_SNR() only uses the raw spikes, trial durations and weights.
+
+    snrEst, f, snrEstf, cumInfo, totWeight, pSNR = preprocSound.estimate_SNR(srData, nPerm=nPerm, rng=snr_seed)
+    r2num = 0
+    r2den = 0
+    for pair in srData["datasets"]:
+        yw = pair["resp"]["weights"]
+        r2num += np.sum(snrEst*yw)
+        r2den += np.sum(1+snrEst*yw)
+    EV = r2num/r2den
+
+    identifier = nwb_file.identifier if isinstance(nwb_file, nwb.NWBFile) else nwb_file
+    result = {
+        'nwb_file_identifier': identifier,
+        'unit' : unit_name,
+        'r2Ceil' : EV,
+        'snr' : snrEst,
+        'pSNR' : pSNR,
+        'f' : f,
+        'snrEstf' : snrEstf,
+        'cumInfo' : cumInfo,
+        'totWeight' : totWeight
+    }
     return result
 
 def process_unit_nostrf(nwb_file, unit_name, model_dir=None, trials_type='playback_trials'):
