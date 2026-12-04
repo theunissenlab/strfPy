@@ -2027,7 +2027,7 @@ def process_unit(nwb_file, unit_name, model_dir=None, trials_type='playback_tria
     preprocess_srData(srData, respChunkLen=respChunkLen, segmentBuffer=segmentBuffer, tdelta=0, plotFlg = -1, derivativeThresh=0.3)
 
     # Estimate the single trial SNR for this data set
-    snrEst, f, snrEstf, cumInfo, totWeight  = preprocSound.estimate_SNR(srData)
+    snrEst, f, snrEstf, cumInfo, totWeight, pSNR = preprocSound.estimate_SNR(srData)
     evOne= snrEst/(snrEst + 1)     # The expected variance (R2-ceiling) for one trial - not used here
     r2num = 0
     r2den = 0

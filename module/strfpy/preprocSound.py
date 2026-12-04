@@ -2,7 +2,7 @@ import os
 import sys
 import numpy as np
 from scipy.io import loadmat
-from scipy.signal import convolve, windows
+from scipy.signal import convolve, windows, fftconvolve
 from scipy.signal import coherence, welch
 import pandas as pd
 import pynwb as nwb
@@ -1075,11 +1075,33 @@ def preprocess_sound_nwb_singletrial(nwb_file, intervals_name, unit_id, preproce
 
         return srData
 
-def estimate_SNR(srData, smWindow=31, smWindowCoh=7):
+def _circshift_psth(trial_spikes, nT, nPerm, minShift, rng):
+    # Build nPerm PSTHs (nPerm x nT) from a list of spike-index arrays (one per trial), where each
+    # trial is independently circularly shifted by a random lag in [minShift, nT-minShift] before summing.
+    # This preserves the within-trial temporal structure but destroys stimulus locking across trials.
+    trial_spikes = [np.asarray(st)[np.asarray(st) < nT] for st in trial_spikes]
+    nSpikes = sum(len(st) for st in trial_spikes)
+    if nSpikes == 0:
+        return np.zeros((nPerm, nT))
+    spikes = np.concatenate(trial_spikes)
+    trialId = np.repeat(np.arange(len(trial_spikes)), [len(st) for st in trial_spikes])
+    shifts = rng.integers(minShift, nT - minShift + 1, size=(nPerm, len(trial_spikes)))
+    shifted = (spikes[None, :] + shifts[:, trialId]) % nT                # nPerm x nSpikes
+    flatIdx = (np.arange(nPerm)[:, None]*nT + shifted).ravel()
+    return np.bincount(flatIdx, minlength=nPerm*nT).reshape(nPerm, nT).astype(float)
+
+
+def estimate_SNR(srData, smWindow=31, smWindowCoh=7, nPerm=1000, rng=None):
     # Estimate the single trial SNR and the coherence in a stimulus response data set.  
     # smWindow is the smoothing window and should match the one used in the model in preprocess_srData() in calcSegmentedModel
     # smWindowCoh is the smoothing window used to calculate the coherence
+    # nPerm is the number of permutations used to obtain a p-value for snrEst. The null distribution is obtained by
+    #   circularly shifting each trial by an independent random lag (at least smWindow from zero) before building the
+    #   psth of each half; this keeps each trial's temporal structure but removes stimulus locking.
+    # rng is a seed or np.random.Generator for reproducible permutations.
+    # Returns snrEst, f, snrEstf, cumInfo, totWeight, pSNR
     
+    rng = np.random.default_rng(rng)
     fftlen = 256
     pairCount = len(srData['datasets'])
     fs = srData['respSampleRate']
@@ -1093,6 +1115,8 @@ def estimate_SNR(srData, smWindow=31, smWindowCoh=7):
 
     totS2 = 0
     totN2 = 0
+    totS2Perm = np.zeros(nPerm)
+    totN2Perm = np.zeros(nPerm)
     totS2f = np.zeros(fftlen//2+1)
     totN2f = np.zeros(fftlen//2+1)
     totWeight = 0
@@ -1144,6 +1168,21 @@ def estimate_SNR(srData, smWindow=31, smWindowCoh=7):
 
         r = Pearson_r(psth1snr, psth2snr)
         snr = (2*r/(1-r))/ntrials # Single trial SNR estimate
+
+        # Null distribution: circularly shift each trial independently, then build the psth of each half
+        minShift = smWindow if nT > 2*smWindow else 0
+        psth1snrPerm = fftconvolve(_circshift_psth(stim_df1, nT, nPerm, minShift, rng), wHann[None, :], mode='same', axes=1)
+        psth2snrPerm = fftconvolve(_circshift_psth(stim_df2, nT, nPerm, minShift, rng), wHann[None, :], mode='same', axes=1)
+        # Vectorized version of Pearson_r (shared mean of both halves)
+        xyMean = (psth1snrPerm.mean(axis=1, keepdims=True) + psth2snrPerm.mean(axis=1, keepdims=True))/2
+        psth1snrPerm -= xyMean
+        psth2snrPerm -= xyMean
+        with np.errstate(invalid='ignore', divide='ignore'):
+            rPerm = np.sum(psth1snrPerm*psth2snrPerm, axis=1)/np.sqrt(np.sum(psth1snrPerm**2, axis=1)*np.sum(psth2snrPerm**2, axis=1))
+        rPerm = np.nan_to_num(rPerm, nan=0.0)
+        with np.errstate(divide='ignore'):
+            snrPerm = (2*rPerm/(1-rPerm))/ntrials
+        snrPerm = np.nan_to_num(np.maximum(snrPerm, 0), posinf=np.finfo(float).max)
         
         # Calculate Coherence
         # Add noise floor to "regularize" the calculation - it prevents 0/0   
@@ -1183,6 +1222,10 @@ def estimate_SNR(srData, smWindow=31, smWindowCoh=7):
         totN2 += N2*ntrials
         totS2 += S2*ntrials
 
+        N2Perm = respPowerST/(1+snrPerm)
+        totN2Perm += N2Perm*ntrials
+        totS2Perm += (respPowerST - N2Perm)*ntrials
+
         # Calculate the overall coherence
         N2f = respPowerfST*(1/(1+SNRf))
         S2f = respPowerfST - N2f
@@ -1194,10 +1237,14 @@ def estimate_SNR(srData, smWindow=31, smWindowCoh=7):
         # Our total weights is a measure of total data points used
         totWeight += nT*ntrials
 
+
     if (totWeight > 0):
         snrEst = totS2/totN2
-        snrEstf = totS2f/totN2f
+        with np.errstate(invalid='ignore', divide='ignore'):
+            snrEstPerm = totS2Perm/totN2Perm
+        pSNR = (1 + np.sum(snrEstPerm >= snrEst))/(nPerm + 1)
 
+        snrEstf = totS2f/totN2f
         # Recaculate the coherence to get rid of noise
         cohTot = snrEstf/(1+snrEstf)
         meanC = np.mean(cohTot[np.argwhere(f>=fs/4.0)])
@@ -1210,11 +1257,12 @@ def estimate_SNR(srData, smWindow=31, smWindowCoh=7):
         cumInfo = np.cumsum(Info)
     else:
         snrEst = 0
+        pSNR = 1.0
         snrEstf = np.zeros(fftlen//2+1)
         cumInfo = np.zeros(fftlen//2+1)
         f = np.linspace(0, fs/2, fftlen//2+1)
 
-    return snrEst, f, snrEstf, cumInfo, totWeight 
+    return snrEst, f, snrEstf, cumInfo, totWeight, pSNR
 
 def calculate_EV(srData, nPoints=200, mult_values=False):
     # iterate through each pair
